@@ -30,17 +30,30 @@ router.get('/:id', async (req, res, next) => {
 /** POST /api/orders —— 长者订餐（基础版：金额=菜品价×份数，补贴/实付暂记 0，留待功能迭代）。 */
 router.post('/', requireRole('ADMIN', 'OPERATOR'), async (req, res, next) => {
   try {
-    const { elderId, mealId, diningType = 'DINE_IN', qty = 1 } = req.body || {};
+    const { elderId, mealId, diningType = 'DINE_IN', qty = 1, deliveryAddressId, twStart, twEnd } = req.body || {};
     if (elderId === undefined || mealId === undefined) return sendError(res, 400, '长者和餐次不能为空');
     const elder = await store.getElderById(Number(elderId));
     if (!elder) return sendError(res, 400, '长者不存在');
     const meal = await store.getMealById(Number(mealId));
     if (!meal) return sendError(res, 400, '餐次不存在');
     if (meal.status !== 'PUBLISHED') return sendError(res, 409, '该餐次未开放订餐');
+
+    if (diningType === 'DELIVERY') {
+      if (deliveryAddressId) {
+        const da = await store.getDeliveryAddressById(Number(deliveryAddressId));
+        if (!da || da.elderId !== Number(elderId)) return sendError(res, 400, '配送地址无效');
+      } else {
+        const addrs = await store.listDeliveryAddresses({ elderId: Number(elderId), status: 'ACTIVE' });
+        if (addrs.length === 0) return sendError(res, 400, '该长者没有配送地址，请先添加');
+      }
+    }
+
     const amount = meal.priceCents * (Number(qty) || 1);
     const order = await store.createOrder({
       elderId: Number(elderId), mealId: Number(mealId), diningType, qty: Number(qty) || 1,
       amountCents: amount, subsidyCents: 0, payCents: amount, status: 'RESERVED',
+      deliveryAddressId: deliveryAddressId ? Number(deliveryAddressId) : undefined,
+      twStart, twEnd,
     });
     return sendData(res, 201, order);
   } catch (e) { return next(e); }

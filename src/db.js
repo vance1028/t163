@@ -30,8 +30,36 @@ async function ensureSchema() {
   const conn = await mysql.createConnection({ ...DB_CONFIG, multipleStatements: true });
   try {
     await conn.query(sql);
+    await migrateColumns(conn);
   } finally {
     await conn.end();
+  }
+}
+
+async function columnExists(conn, table, column) {
+  const [rows] = await conn.query(
+    `SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS
+     WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND COLUMN_NAME = ?`,
+    [DB_CONFIG.database, table, column]
+  );
+  return rows.length > 0;
+}
+
+async function migrateColumns(conn) {
+  const migrations = [
+    { table: 'canteens', column: 'lng', def: 'DECIMAL(12, 8) NULL' },
+    { table: 'canteens', column: 'lat', def: 'DECIMAL(12, 8) NULL' },
+    { table: 'canteens', column: 'keep_warm_minutes', def: 'INT NOT NULL DEFAULT 45' },
+    { table: 'meals', column: 'keep_warm_minutes', def: 'INT NULL' },
+    { table: 'orders', column: 'delivery_address_id', def: 'INT UNSIGNED NULL' },
+    { table: 'orders', column: 'tw_start', def: 'TIME NULL' },
+    { table: 'orders', column: 'tw_end', def: 'TIME NULL' },
+  ];
+  for (const m of migrations) {
+    const exists = await columnExists(conn, m.table, m.column);
+    if (!exists) {
+      await conn.query(`ALTER TABLE ${m.table} ADD COLUMN ${m.column} ${m.def}`);
+    }
   }
 }
 
@@ -39,7 +67,14 @@ async function resetAll() {
   const conn = await getPool().getConnection();
   try {
     await conn.query('SET FOREIGN_KEY_CHECKS = 0');
-    for (const t of ['orders', 'meals', 'elders', 'canteens', 'users']) {
+    for (const t of [
+      'undeliverable_orders',
+      'delivery_route_stops',
+      'delivery_routes',
+      'delivery_staff',
+      'delivery_addresses',
+      'orders', 'meals', 'elders', 'canteens', 'users'
+    ]) {
       await conn.query(`TRUNCATE TABLE ${t}`);
     }
     await conn.query('SET FOREIGN_KEY_CHECKS = 1');
