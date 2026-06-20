@@ -66,15 +66,66 @@ function minutesOfDayToDate(baseDate, minutes) {
 /* ----------------------------- 单条路线可行性评估 ----------------------------- */
 
 /**
+ * 计算纯行驶+服务的累计时间（不含等待）
+ * 返回数组：driveTo[i] = 从 depot 出发到第 i 站的纯行驶+服务时间之和，单位分钟
+ * 也返回最后一站返回 depot 的时间
+ */
+function computeDriveProfile(depot, staff, stops, serviceMin) {
+  const driveTo = [];
+  let accum = 0;
+  let prevPoint = { lng: depot.lng, lat: depot.lat };
+
+  for (let i = 0; i < stops.length; i++) {
+    const order = stops[i].order;
+    const legDist = haversineDistanceMeters(prevPoint, order);
+    const legDur = estimateDriveTimeMinutes(legDist, staff.speedKmh);
+    accum += legDur;
+    driveTo.push(accum);
+    accum += serviceMin;
+    prevPoint = order;
+  }
+
+  const returnLegDist = haversineDistanceMeters(prevPoint, depot);
+  const returnLegDur = estimateDriveTimeMinutes(returnLegDist, staff.speedKmh);
+
+  return { driveTo, returnLegDur };
+}
+
+/**
  * 给一条 stop 序列（不含起点），计算每站的 eta/etd/wait/leg，
- * 返回 { feasible, stops, totalDistance, totalDuration, violations }
+ * 返回 { feasible, stops, totalDistance, totalDuration, violations, depotDepartureMin }
  *
  * stops 输入格式：[{ order, ... }]
  * 输出会在每个 stop 上补 eta/etd/waitMin/legDist/legDur
+ *
+ * 支持两种模式：
+ *   1. 固定出发时间：传入 depotDepartureMin
+ *   2. 自动选最优出发时间（默认）：autoDeparture=true，自动选最晚可行出发时间
  */
 function evaluateRoute(depot, staff, stops, opts = {}) {
   const serviceMin = opts.serviceMinutes ?? 2;
-  const depotDepartureMin = opts.depotDepartureMin ?? staff.workStartMin;
+  const autoDeparture = opts.autoDeparture !== false;
+
+  if (stops.length === 0) {
+    return {
+      feasible: true,
+      stops: [],
+      totalDistance: 0,
+      totalDuration: 0,
+      totalQty: 0,
+      violations: [],
+      depotDepartureMin: staff.workStartMin,
+    };
+  }
+
+  let depotDepartureMin = opts.depotDepartureMin ?? staff.workStartMin;
+
+  if (autoDeparture) {
+    const optimal = findOptimalDeparture(depot, staff, stops, serviceMin);
+    if (optimal) {
+      depotDepartureMin = optimal;
+    }
+  }
 
   const resultStops = [];
   let totalDist = 0;
@@ -106,7 +157,7 @@ function evaluateRoute(depot, staff, stops, opts = {}) {
       });
     }
 
-    const timeSinceDeparture = leaveMin - depotDepartureMin;
+    const timeSinceDeparture = arrivalMin - depotDepartureMin;
     if (timeSinceDeparture > order.keepWarmMin + 1e-6) {
       violations.push({
         stopIndex: i, code: 'KEEP_WARM_VIOLATION',
@@ -129,17 +180,16 @@ function evaluateRoute(depot, staff, stops, opts = {}) {
     currTimeMin = leaveMin;
   }
 
-  if (stops.length > 0) {
-    const returnLegDist = haversineDistanceMeters(prevPoint, depot);
-    const returnLegDur = estimateDriveTimeMinutes(returnLegDist, staff.speedKmh);
-    const backToDepotMin = currTimeMin + returnLegDur;
-    totalDist += returnLegDist;
-    if (backToDepotMin > staff.workEndMin + 1e-6) {
-      violations.push({
-        stopIndex: stops.length, code: 'WORK_HOUR_VIOLATION',
-        message: `返回助餐点 ${formatMin(backToDepotMin)}，晚于下班时间 ${formatMin(staff.workEndMin)}`,
-      });
-    }
+  const returnLegDist = haversineDistanceMeters(prevPoint, depot);
+  const returnLegDur = estimateDriveTimeMinutes(returnLegDist, staff.speedKmh);
+  const backToDepotMin = currTimeMin + returnLegDur;
+  totalDist += returnLegDist;
+
+  if (backToDepotMin > staff.workEndMin + 1e-6) {
+    violations.push({
+      stopIndex: stops.length, code: 'WORK_HOUR_VIOLATION',
+      message: `返回助餐点 ${formatMin(backToDepotMin)}，晚于下班时间 ${formatMin(staff.workEndMin)}`,
+    });
   }
 
   const totalDur = currTimeMin - depotDepartureMin;
@@ -159,7 +209,51 @@ function evaluateRoute(depot, staff, stops, opts = {}) {
     totalDuration: Math.round(totalDur),
     totalQty,
     violations,
+    depotDepartureMin,
   };
+}
+
+/**
+ * 解析法计算最晚可行出发时间
+ * 返回最佳出发时间（分钟数），如果找不到可行解返回 null
+ *
+ * 分析：
+ *   - 保温约束：越早出发越容易违规（等待时间占保温）
+ *   - 时间窗/工时约束：越晚出发越容易违规
+ *   - 可行域为 [D_min, D_max]，取 D_max 作为最优解（最晚出发，减少等待）
+ *
+ * D_min 由最早出发时间 + 保温约束下界决定
+ * D_max 由时间窗上界 + 工时上界决定
+ */
+function findOptimalDeparture(depot, staff, stops, serviceMin) {
+  const { driveTo, returnLegDur } = computeDriveProfile(depot, staff, stops, serviceMin);
+
+  for (let i = 0; i < stops.length; i++) {
+    if (driveTo[i] > stops[i].order.keepWarmMin + 1e-6) {
+      return null;
+    }
+  }
+
+  let dMin = staff.workStartMin;
+  for (let i = 0; i < stops.length; i++) {
+    const minForKw = stops[i].order.twStartMin - stops[i].order.keepWarmMin;
+    if (minForKw > dMin) dMin = minForKw;
+  }
+
+  let dMax = Infinity;
+  for (let i = 0; i < stops.length; i++) {
+    const maxForTw = stops[i].order.twEndMin - driveTo[i];
+    if (maxForTw < dMax) dMax = maxForTw;
+  }
+  const totalServiceAndDrive = stops.length > 0 ? driveTo[stops.length - 1] + serviceMin : 0;
+  const maxForWork = staff.workEndMin - returnLegDur - totalServiceAndDrive;
+  if (maxForWork < dMax) dMax = maxForWork;
+
+  if (dMin > dMax + 1e-6) {
+    return null;
+  }
+
+  return dMax - 1e-4;
 }
 
 function formatMin(m) {
@@ -242,9 +336,65 @@ function buildRouteForStaff(depot, staff, orders, opts) {
     totalDistance: finalEval.totalDistance,
     totalDuration: finalEval.totalDuration,
     totalQty: finalEval.totalQty,
+    depotDepartureMin: finalEval.depotDepartureMin,
     assignedOrderIds: Array.from(assigned),
     feasible: finalEval.feasible,
     violations: finalEval.violations,
+  };
+}
+
+/* ----------------------------- 不可配送原因诊断 ----------------------------- */
+
+/**
+ * 诊断单个订单为什么不可配送
+ * 返回 { reasonCode, reason, detailViolations }
+ */
+function diagnoseOrder(order, staffList, depot, opts = {}) {
+  const serviceMin = opts.serviceMinutes ?? 2;
+  const violationsByStaff = [];
+
+  for (const staff of staffList) {
+    const ev = evaluateRoute(depot, staff, [{ order }], { serviceMinutes: serviceMin });
+    if (ev.feasible) {
+      return {
+        feasibleSolo: true,
+        reasonCode: 'CAPACITY_LIMIT',
+        reason: '订单本身可配送，但现有配送员已满载，无法承接更多订单',
+      };
+    }
+    violationsByStaff.push({
+      staffId: staff.id,
+      violations: ev.violations.map(v => ({ code: v.code, message: v.message })),
+    });
+  }
+
+  const allCodes = new Set();
+  for (const vs of violationsByStaff) {
+    for (const v of vs.violations) allCodes.add(v.code);
+  }
+
+  const reasons = [];
+  if (allCodes.has('TIME_WINDOW_VIOLATION')) {
+    reasons.push({ code: 'TIME_WINDOW_VIOLATION', text: '送达时间窗与配送员工作时段不匹配，或行驶时间过长无法准时送达' });
+  }
+  if (allCodes.has('KEEP_WARM_VIOLATION')) {
+    reasons.push({ code: 'KEEP_WARM_VIOLATION', text: '保温时限太短，任何配送员都无法在时限内送达' });
+  }
+  if (allCodes.has('WORK_HOUR_VIOLATION')) {
+    reasons.push({ code: 'WORK_HOUR_VIOLATION', text: '订单时间窗超出配送员工作时段' });
+  }
+  if (allCodes.has('CAPACITY_VIOLATION')) {
+    reasons.push({ code: 'CAPACITY_VIOLATION', text: '单份订单数量超过配送员最大载量' });
+  }
+
+  const primaryCode = reasons.length > 0 ? reasons[0].code : 'INFEASIBLE';
+  const reasonTexts = reasons.map(r => r.text).join('；');
+
+  return {
+    feasibleSolo: false,
+    reasonCode: primaryCode,
+    reason: reasonTexts || '无法满足配送约束',
+    detailViolations: violationsByStaff,
   };
 }
 
@@ -337,6 +487,7 @@ function planRoutes({ orders, staffList, depot, serveDate, mealType, opts = {} }
           existingRoute.totalDistance = bestInsert.totalDistance;
           existingRoute.totalDuration = bestInsert.totalDuration;
           existingRoute.totalQty = bestInsert.totalQty;
+          existingRoute.depotDepartureMin = bestInsert.depotDepartureMin;
           existingRoute.assignedOrderIds.push(order.id);
         } else {
           routes.push({
@@ -345,6 +496,7 @@ function planRoutes({ orders, staffList, depot, serveDate, mealType, opts = {} }
             totalDistance: bestInsert.totalDistance,
             totalDuration: bestInsert.totalDuration,
             totalQty: bestInsert.totalQty,
+            depotDepartureMin: bestInsert.depotDepartureMin,
             assignedOrderIds: [order.id],
           });
         }
@@ -357,10 +509,13 @@ function planRoutes({ orders, staffList, depot, serveDate, mealType, opts = {} }
   balanceLoad(routes, activeStaff, depot, { serviceMinutes: serviceMin });
 
   for (const o of remainingOrders) {
+    const diag = diagnoseOrder(o, activeStaff, depot, { serviceMinutes: serviceMin });
     undeliverable.push({
       orderId: o.id,
-      reasonCode: 'INFEASIBLE',
-      reason: '在当前配送员配置下，无法同时满足时间窗、保温时限和载量约束',
+      reasonCode: diag.reasonCode,
+      reason: diag.reason,
+      feasibleSolo: diag.feasibleSolo,
+      detailViolations: diag.detailViolations,
     });
   }
 
@@ -415,6 +570,7 @@ function balanceLoad(routes, staffList, depot, opts) {
         leastLoaded.totalDistance = cand.totalDistance;
         leastLoaded.totalDuration = cand.totalDuration;
         leastLoaded.totalQty = cand.totalQty;
+        leastLoaded.depotDepartureMin = cand.depotDepartureMin;
         leastLoaded.assignedOrderIds.push(order.id);
 
         mostLoaded.stops.splice(i, 1);
@@ -422,6 +578,7 @@ function balanceLoad(routes, staffList, depot, opts) {
         mostLoaded.totalDistance = ev.totalDistance;
         mostLoaded.totalDuration = ev.totalDuration;
         mostLoaded.totalQty = ev.totalQty;
+        mostLoaded.depotDepartureMin = ev.depotDepartureMin;
         mostLoaded.assignedOrderIds = mostLoaded.stops.map(s => s.order.id);
 
         improved = true;
@@ -504,13 +661,17 @@ function replanAfterStaffLeave({ existingRoutes, leaveStaffId, staffList, depot,
       bestRoute.totalDistance = bestInsert.totalDistance;
       bestRoute.totalDuration = bestInsert.totalDuration;
       bestRoute.totalQty = bestInsert.totalQty;
+      bestRoute.depotDepartureMin = bestInsert.depotDepartureMin;
       bestRoute.assignedOrderIds.push(order.id);
       reassigned.push(order.id);
     } else {
+      const diag = diagnoseOrder(order, availableStaff, depot, opts);
       undeliverable.push({
         orderId: order.id,
-        reasonCode: 'STAFF_LEAVE_NO_SLOT',
-        reason: '配送员请假后，其他配送员无法在约束内承接此订单',
+        reasonCode: diag.reasonCode,
+        reason: '配送员请假后，' + diag.reason,
+        feasibleSolo: diag.feasibleSolo,
+        detailViolations: diag.detailViolations,
       });
     }
   }
@@ -546,9 +707,14 @@ function formatRouteWithDates(route, serveDate) {
     legDuration: s.legDuration,
   }));
 
-  const startTime = route.stops.length > 0
-    ? minutesOfDayToDate(base, route.stops[0].etaMin - route.stops[0].waitMin - route.stops[0].legDuration)
-    : null;
+  let startTime = null;
+  if (route.stops.length > 0) {
+    if (route.depotDepartureMin !== undefined) {
+      startTime = minutesOfDayToDate(base, route.depotDepartureMin);
+    } else {
+      startTime = minutesOfDayToDate(base, route.stops[0].etaMin - route.stops[0].waitMin - route.stops[0].legDuration);
+    }
+  }
   const endTime = route.stops.length > 0
     ? minutesOfDayToDate(base, route.stops[route.stops.length - 1].etdMin)
     : null;
@@ -572,12 +738,16 @@ function formatRouteWithDates(route, serveDate) {
 module.exports = {
   haversineDistanceMeters,
   estimateDriveTimeMinutes,
+  computeDriveProfile,
   evaluateRoute,
   tryInsertBest,
   buildRouteForStaff,
   planRoutes,
+  balanceLoad,
   addOrdersToPlan,
   replanAfterStaffLeave,
+  diagnoseOrder,
+  findOptimalDeparture,
   formatRouteWithDates,
   timeToMinutesOfDay,
   minutesOfDayToDate,
